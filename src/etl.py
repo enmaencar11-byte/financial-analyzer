@@ -96,6 +96,26 @@ TOLERANCIA_CUADRE = 1.0   # margen por redondeo en la unidad declarada
 FILA_NOMBRE_REAL = 4
 FILA_NOMBRE_TRABAJO = 5
 
+FILA_UNIDAD = 13          # Datos Generales: 'Unidad de los valores'
+
+# Cada emisor publica en la unidad que decide. Acero Estrella reporta en
+# pesos completos y César Iglesias en miles. Las razones financieras son
+# invariantes a la escala, pero el EVA, el capital invertido y cualquier
+# comparación de magnitudes absolutas entre emisores no lo son: mezclar
+# unidades produce un emisor mil veces mayor que los demás.
+#
+# La plantilla conserva la cifra tal como aparece en el estado auditado,
+# de modo que sigue siendo verificable celda por celda contra el PDF, y
+# la conversión a una unidad común ocurre aquí, una sola vez.
+FACTORES_UNIDAD = {
+    'unidades': 1.0,
+    'miles': 1_000.0,
+    'millones': 1_000_000.0,
+}
+
+# La tasa efectiva es un cociente, no un importe: escalarla la destruiría.
+COLUMNAS_NO_MONETARIAS = {'tasa_impuesto_efectiva'}
+
 
 def _valor(hoja, fila, columna):
     """Lee una celda y devuelve 0.0 si está vacía."""
@@ -104,6 +124,39 @@ def _valor(hoja, fila, columna):
         return 0.0
     return float(v)
 
+def _factor_unidad(libro, emisor=''):
+    """
+    Devuelve el factor que lleva las cifras de la plantilla a pesos.
+
+    Se exige una declaración explícita y se rechaza el archivo si falta.
+    Suponer una unidad por omisión seria el peor error posible aqui: un
+    emisor que reporta en miles leido como unidades entra en el
+    consolidado mil veces mas pequeno, sin descuadrar ninguna
+    verificacion, porque todas sus partidas estan igualmente escaladas.
+    El error sobreviviria a los controles y solo se manifestaria al
+    comparar emisores.
+    """
+    texto = libro['Datos Generales'].cell(row=FILA_UNIDAD, column=2).value
+    if texto is None or str(texto).strip() == '':
+        raise ValueError(
+            f'{emisor or "La plantilla"} no declara la unidad de los valores.\n'
+            f'Escriba Unidades, Miles o Millones en la celda B{FILA_UNIDAD} '
+            f'de la hoja Datos Generales.')
+
+    # 'Millones' contiene 'mil', de modo que debe comprobarse primero.
+    t = str(texto).strip().lower()
+    if 'mill' in t:
+        clave = 'millones'
+    elif 'mil' in t or '000' in t:
+        clave = 'miles'
+    elif 'unidad' in t:
+        clave = 'unidades'
+    else:
+        raise ValueError(
+            f'{emisor or "La plantilla"}: unidad no reconocida ({texto!r}).\n'
+            f'Valores admitidos: Unidades, Miles, Millones.')
+
+    return FACTORES_UNIDAD[clave]
 
 def _nombre_emisor(libro):
     """
@@ -202,6 +255,7 @@ def leer_plantilla(ruta):
 
     emisor = _nombre_emisor(libro)
     ejercicios = _ejercicios(balance, emisor)
+    factor = _factor_unidad(libro, emisor)
 
     errores = _verificar_cuadre(balance, emisor, ejercicios)
     if errores:
@@ -215,10 +269,11 @@ def leer_plantilla(ruta):
     filas = []
     for col, anio in ejercicios:
         registro = {'empresa': emisor, 'anio': anio}
-        for fila, columna in FILAS_BALANCE.items():
-            registro[columna] = _valor(balance, fila, col)
-        for fila, columna in FILAS_RESULTADOS.items():
-            registro[columna] = _valor(resultados, fila, col)
+        for origen, mapeo in ((balance, FILAS_BALANCE),
+                              (resultados, FILAS_RESULTADOS)):
+            for fila, columna in mapeo.items():
+                v = _valor(origen, fila, col)
+                registro[columna] = v if columna in COLUMNAS_NO_MONETARIAS else v * factor
         filas.append(registro)
 
     return pd.DataFrame(filas)
